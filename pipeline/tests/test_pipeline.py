@@ -32,6 +32,29 @@ def synth(tl, path: Path, speed: float, lead: float, sr: int = 22050) -> None:
     sf.write(path, y / max(1e-9, np.abs(y).max()) * 0.8, sr)
 
 
+class _KiAttrappe:
+    """Tut so, als sei die lokale KI eingerichtet; ein Aufruf löst KiGerufen aus."""
+
+    class KiGerufen(Exception):
+        pass
+
+    def __enter__(self):
+        import playalong.ki as ki
+
+        self.ki, self.orig = ki, (ki.status, ki.separate_and_transcribe)
+        ki.status = lambda: {"installed": True}
+
+        def sep(*_a, **_k):
+            raise self.KiGerufen()
+
+        ki.separate_and_transcribe = sep
+        return self
+
+    def __exit__(self, *exc):
+        self.ki.status, self.ki.separate_and_transcribe = self.orig
+        return False
+
+
 class TimelineTest(unittest.TestCase):
     def test_demo_wie_im_player(self):
         tl = build_timeline(load_musicxml(DEMO))
@@ -91,9 +114,12 @@ class DraftTest(unittest.TestCase):
             synth(tl, wav, 1.0, lead)
             tr._to_musicxml = spy
             try:
-                draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
+                draft = tr.transcribe(str(wav), "Test", verfahren="schnell", progress=lambda *_: None)
             finally:
                 tr._to_musicxml = orig
+            # „automatisch“: gehaltene Melodie -> lokale KI, ohne KI -> schnell/gehalten
+            with _KiAttrappe() as k, self.assertRaises(k.KiGerufen):
+                tr.transcribe(str(wav), "Test", progress=lambda *_: None)
         self.assertEqual(draft.key_fifths_concert, -2)  # B-Dur
         self.assertAlmostEqual(draft.tempo, 92, delta=6)
         # Anteil richtig erkannter 16tel (klingende Tonhöhe)
@@ -141,7 +167,8 @@ class DraftTest(unittest.TestCase):
             sf.write(wav, y / np.abs(y).max() * 0.8, sr)
             tr._to_musicxml = spy
             try:
-                draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
+                with _KiAttrappe():  # „automatisch“: gezupfte Melodie -> schnelles Verfahren, KI nicht gerufen
+                    draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
             finally:
                 tr._to_musicxml = orig
         self.assertEqual(draft.mode, "gezupft")
@@ -166,18 +193,33 @@ class KiTest(unittest.TestCase):
 
         grid = np.arange(0, 4.01, 0.25)  # 16 Sechzehntel à 0,25 s
         events = [
-            [0.0, 0.5, 72, 0.8], [0.01, 0.5, 60, 0.9],  # gleichzeitig: höherer Ton zählt
+            [0.0, 0.5, 67, 0.8], [0.01, 0.5, 60, 0.9],  # gleichzeitig: höherer Ton zählt
             [0.5, 1.0, 110, 0.7],  # zu hoch -> in den Klarinettenumfang geholt
             [1.0, 1.02, 70, 0.9],  # zu kurz -> verworfen
             [1.5, 3.0, 74, 0.6], [2.0, 2.5, 76, 0.6],  # einstimmig: 74 endet bei 76
         ]
         cells, starts, _ = _cells_from_events(events, grid)
-        self.assertEqual(cells[0:2], [72, 72])
+        self.assertEqual(cells[0:2], [67, 67])
         self.assertTrue(MIDI_LO <= cells[2] <= MIDI_HI and cells[2] % 12 == 110 % 12)
         self.assertIsNone(cells[4])
         self.assertEqual(cells[6:8], [74, 74])
         self.assertEqual(cells[8], 76)
         self.assertEqual([i for i, s in enumerate(starts) if s], [0, 2, 6, 8])
+        # Oktave über einem lauteren tieferen Ton gilt als Oberton und wird verworfen
+        cells, _, _ = _cells_from_events([[0.0, 0.5, 72, 0.8], [0.01, 0.5, 60, 0.9]], grid)
+        self.assertEqual(cells[0:2], [60, 60])
+
+    def test_melodie_halten(self):
+        from playalong.transcribe import _cells_from_events
+
+        grid = np.arange(0, 4.01, 0.25)
+        # leiserer Begleitanschlag unter einem weiterklingenden Melodieton: Melodie bleibt
+        cells, starts, _ = _cells_from_events([[0.0, 2.0, 72, 0.8], [0.5, 1.0, 64, 0.4]], grid)
+        self.assertEqual(cells[0:8], [72] * 8)
+        self.assertEqual([i for i, s in enumerate(starts) if s], [0])
+        # echter Schritt abwärts (voriger Ton ist zu Ende): neuer Ton zählt
+        cells, _, _ = _cells_from_events([[0.0, 1.0, 72, 0.8], [1.0, 2.0, 67, 0.8]], grid)
+        self.assertEqual(cells[4:8], [67] * 4)
 
     def test_spurwahl(self):
         from playalong.ki import choose_stem

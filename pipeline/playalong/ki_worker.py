@@ -3,6 +3,7 @@ nicht in der Werkstatt selbst, und importiert deshalb nichts aus dem Paket `play
 
     python ki_worker.py --vorbereiten
     python ki_worker.py --audio lied.mp3 --out ordner
+    python ki_worker.py --spuren vocals=a.wav piano=b.wav --out ordner   (nur Messungen: ohne Demucs)
 
 1. Demucs (htdemucs_6s) trennt die Aufnahme in Spuren: Gesang, Gitarre, Klavier, Bass, Schlagzeug, Rest.
 2. Basic Pitch erkennt in den melodietauglichen Spuren die Noten.
@@ -70,10 +71,6 @@ def run(audio: str, out: Path) -> dict:
     energy = {name: float((src ** 2).mean()) for name, src in zip(model.sources, sources)}
     total = sum(energy.values()) or 1.0
     result: dict = {"model": MODEL, "stems": {}}
-    logging.disable(logging.WARNING)
-    from basic_pitch import ICASSP_2022_MODEL_PATH
-    from basic_pitch.inference import predict
-
     for name, src in zip(model.sources, sources):
         share = energy[name] / total
         entry: dict = {"energy": round(share, 4)}
@@ -81,14 +78,42 @@ def run(audio: str, out: Path) -> dict:
             f = out / f"{name}.wav"
             sf.write(f, src.numpy().T, model.samplerate)
             say(f"Noten werden erkannt: Spur „{name}“ …")
-            _, _, events = predict(str(f), ICASSP_2022_MODEL_PATH, onset_threshold=0.5, frame_threshold=0.3,
-                                   minimum_note_length=60)
             entry["file"] = str(f)
-            entry["events"] = [[round(float(e[0]), 4), round(float(e[1]), 4), int(e[2]), round(float(e[3]), 3)]
-                               for e in events]
+            entry["events"] = _notes(f)
         result["stems"][name] = entry
     (out / "ergebnis.json").write_text(json.dumps(result), encoding="utf-8")
     say("KI-Auswertung fertig.")
+    return result
+
+
+def _notes(file: str) -> list:
+    logging.disable(logging.WARNING)
+    from basic_pitch import ICASSP_2022_MODEL_PATH
+    from basic_pitch.inference import predict
+
+    _, _, events = predict(str(file), ICASSP_2022_MODEL_PATH, onset_threshold=0.5, frame_threshold=0.3,
+                           minimum_note_length=60)
+    return [[round(float(e[0]), 4), round(float(e[1]), 4), int(e[2]), round(float(e[3]), 3)] for e in events]
+
+
+def run_stems(stems: list[str], out: Path) -> dict:
+    """Für Messungen am Testsatz: fertige Spuren (Name=Datei) statt Demucs-Trennung.
+    Energieanteile werden wie bei Demucs aus den Spuren berechnet."""
+    import soundfile as sf
+
+    out.mkdir(parents=True, exist_ok=True)
+    pairs = [s.split("=", 1) for s in stems]
+    energy = {}
+    for name, f in pairs:
+        y, _ = sf.read(f)
+        energy[name] = float((y ** 2).mean())
+    total = sum(energy.values()) or 1.0
+    result: dict = {"model": "vorgegebene Spuren", "stems": {}}
+    for name, f in pairs:
+        say(f"Noten werden erkannt: Spur „{name}“ …")
+        result["stems"][name] = {"energy": round(energy[name] / total, 4), "file": str(Path(f).resolve()),
+                                 "events": _notes(f)}
+    (out / "ergebnis.json").write_text(json.dumps(result), encoding="utf-8")
     return result
 
 
@@ -104,10 +129,13 @@ def main() -> int:
     p.add_argument("--vorbereiten", action="store_true")
     p.add_argument("--audio")
     p.add_argument("--out")
+    p.add_argument("--spuren", nargs="+")
     a = p.parse_args()
     try:
         if a.vorbereiten:
             prepare()
+        elif a.spuren:
+            run_stems(a.spuren, Path(a.out))
         else:
             run(a.audio, Path(a.out))
         return 0
