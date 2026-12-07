@@ -165,6 +165,8 @@ Echte Konzertaufnahmen (andere Klangfarben, Hall, rubato) sind schwieriger. Dort
 python -m unittest discover -s tests -v                  # Tests
 python testdata/make_demo_scores.py ../player/public/demo  # Demo-Partituren neu erzeugen
 python testdata/make_warped_audio.py in.mp3 out.mp3      # verzerrte Testaufnahme (benötigt ffmpeg)
+python testdata/testsatz.py erzeugen ordner              # Testsatz für den Rohentwurf (FluidSynth, music21)
+python testdata/testsatz.py messen ordner --spuren echt  # F1 je Besetzung (schnell und KI)
 playalong sync partitur.mxl aufnahme.mp3 --bericht bericht.html   # nur abgleichen
 ```
 

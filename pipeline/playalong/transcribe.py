@@ -24,7 +24,7 @@ Die Taktzeiten sind aus Schritt 1 bekannt -> sync.json ohne weiteren Abgleich.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from xml.sax.saxutils import escape
 
 import numpy as np
@@ -62,6 +62,7 @@ class Draft:
     mode: str  # tatsächlich verwendet: „gezupft“ oder „gehalten“
     confidence: float  # 0..1
     confidence_label: str  # gut / mittel / unsicher
+    notes: list = field(default_factory=list)  # erkannte Töne [Beginn s, Ende s, MIDI klingend] (für Messungen)
 
 
 # --------------------------------------------------------------------------- Merkmale
@@ -312,6 +313,9 @@ KI_MIN_DUR = 0.06  # kürzere erkannte Töne verwerfen (s)
 OVERTONE_STEPS = (12, 19, 24, 28)  # Oktave, Duodezime, Doppeloktave, große Terz darüber
 KI_OVERTONE_FACTOR = 1.0  # Ton gilt als Oberton, wenn er nicht lauter ist als der tiefere Ton (Testsatz: Klarinette 0,25 -> 0,54)
 KI_OVERTONES = True
+KI_HOLD = True  # Begleitanschläge unter einem gehaltenen Melodieton überspringen
+KI_HOLD_MIN = 0.1  # so lange (s) muss der vorige Ton nach dem Anschlag noch klingen
+KI_HOLD_AMP = 1.0  # … und der neue Ton darf höchstens so laut sein wie er (Anteil)
 
 
 def _cells_from_events(events, grid) -> tuple[list, list, float]:
@@ -335,11 +339,17 @@ def _cells_from_events(events, grid) -> tuple[list, list, float]:
         loud = max(x[3] for x in g)
         cand = [x for x in g if x[3] >= 0.5 * loud]
         s, e, p, a = max(cand, key=lambda x: x[2])
-        while p < MIDI_LO:
-            p += 12
-        while p > MIDI_HI:
-            p -= 12
+        if (KI_HOLD and notes and p < notes[-1][2] and notes[-1][1] - s >= KI_HOLD_MIN
+                and a < KI_HOLD_AMP * notes[-1][3]):
+            # Melodie halten: der vorige (höhere) Ton klingt noch deutlich weiter, dieser Anschlag
+            # kommt also aus der Begleitung (z. B. Keyboards in derselben Spur wie die Trompete)
+            continue
         notes.append([s, e, p, a])
+    for n in notes:
+        while n[2] < MIDI_LO:
+            n[2] += 12
+        while n[2] > MIDI_HI:
+            n[2] -= 12
     for k in range(len(notes) - 1):  # einstimmig: Ton endet spätestens beim nächsten Anschlag
         notes[k][1] = min(notes[k][1], notes[k + 1][0])
     n_cells = len(grid) - 1
@@ -576,8 +586,9 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
     xml, n_notes = _to_musicxml(cells, n_bars, per_bar, beats_per_bar, tempo, fifths, title, composer, starts,
                                 minor=not major)
     voiced_ratio = sum(c is not None for c in cells) / max(1, len(cells))
+    found = [[float(grid[a]), float(grid[min(b, len(grid) - 1)]), int(p)] for a, b, p in _notes_from_cells(cells, starts)]
     return Draft(xml, measure_times, end_time, duration, tempo, beats_per_bar, fifths, n_notes, voiced_ratio,
-                 mode, conf, label)
+                 mode, conf, label, found)
 
 
 # --------------------------------------------------------------------------- Notation

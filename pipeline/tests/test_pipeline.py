@@ -209,6 +209,18 @@ class KiTest(unittest.TestCase):
         cells, _, _ = _cells_from_events([[0.0, 0.5, 72, 0.8], [0.01, 0.5, 60, 0.9]], grid)
         self.assertEqual(cells[0:2], [60, 60])
 
+    def test_melodie_halten(self):
+        from playalong.transcribe import _cells_from_events
+
+        grid = np.arange(0, 4.01, 0.25)
+        # leiserer Begleitanschlag unter einem weiterklingenden Melodieton: Melodie bleibt
+        cells, starts, _ = _cells_from_events([[0.0, 2.0, 72, 0.8], [0.5, 1.0, 64, 0.4]], grid)
+        self.assertEqual(cells[0:8], [72] * 8)
+        self.assertEqual([i for i, s in enumerate(starts) if s], [0])
+        # echter Schritt abwärts (voriger Ton ist zu Ende): neuer Ton zählt
+        cells, _, _ = _cells_from_events([[0.0, 1.0, 72, 0.8], [1.0, 2.0, 67, 0.8]], grid)
+        self.assertEqual(cells[4:8], [67] * 4)
+
     def test_spurwahl(self):
         from playalong.ki import choose_stem
 
