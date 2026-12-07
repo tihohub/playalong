@@ -14,7 +14,9 @@ Vorgehen (nur CPU, nur librosa/numpy):
     Mehrheitsentscheidung.
 4b. „gezupft“ (Banjo, Mandoline, Gitarre, Klavier): Töne beginnen an hörbaren Anschlägen;
     je Anschlag zählt die Tonhöhe, deren Energie dort neu einsetzt.
-    „automatisch“ rechnet beide und nimmt das eindeutigere Ergebnis.
+    Instrument „automatisch“: gezupft, wenn die Melodietöne nach dem Anschlag schnell abklingen.
+Verfahren „automatisch“ (Standard): gezupfte Melodie -> schnelles Verfahren, sonst lokale KI
+(Demucs + Basic Pitch), falls eingerichtet. So war es am Testsatz je Besetzung am genauesten.
 5. Melodielinie glätten: Oktave je Ton im Zusammenhang wählen (Viterbi: kleine Sprünge, nahe der
    gleitenden Hauptlage, andere Oktave nur wenn hörbar); kurze Ausreißer entfernen.
 6. Tonart schätzen (Krumhansl), MusicXML in B-Notation schreiben, Sicherheit angeben.
@@ -469,7 +471,7 @@ TYPE = {16: ("whole", 0), 12: ("half", 1), 8: ("half", 0), 6: ("quarter", 1), 4:
 
 
 def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: int = 4,
-               instrument: str = "auto", lage: str = "auto", smooth: bool = True, verfahren: str = "schnell",
+               instrument: str = "auto", lage: str = "auto", smooth: bool = True, verfahren: str = "auto",
                spur: str = "auto", tempo_faktor: float = 1.0, octave_check: bool = True,
                progress=print) -> Draft:
     import librosa
@@ -508,6 +510,32 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
     grid.append(beats[-1])
     grid = np.array(grid)
 
+    decay = None
+    if verfahren == "auto":
+        # Wahl nach Instrument (Testsatz-F1: gezupft schnell 0,94 / KI ca. 0,42,
+        # Bläser, Gesang, Streicher KI 0,47-0,54 / schnell 0,00-0,49)
+        progress("Melodie-Instrument wird bestimmt …")
+        times, sal, att = _spectra(y, lage)
+        pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
+        plucked = instrument == "gezupft" or (instrument == "auto" and decay < PLUCK_DECAY)
+        if instrument == "auto":
+            progress(f"Melodie-Instrument erkannt als „{'gezupft' if plucked else 'gehalten'}“ "
+                     f"(Abklingen auf {decay:.0%} nach 0,2 s).")
+        if plucked:
+            verfahren = "schnell"
+            instrument = "gezupft"
+            progress("Gezupfte Melodie: schnelles Verfahren (dafür am genauesten).")
+        else:
+            from . import ki
+
+            if ki.status()["installed"]:
+                verfahren = "ki"
+                progress("Gehaltene Melodie: lokale KI (dafür am genauesten).")
+            else:
+                verfahren = "schnell"
+                instrument = "gehalten"
+                progress("Lokale KI ist nicht eingerichtet: schnelles Verfahren "
+                         "(genauer wäre die KI, einmalig „KI einrichten“).")
     if verfahren == "ki":
         from . import ki
 
@@ -519,24 +547,27 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
         cells, starts, _ = _cells_from_events(res["stems"][stem]["events"], grid)
         conf = _line_clarity(cells, starts, times, sal, grid)
         mode = f"KI, Spur {ki.STEM_NAMES.get(stem, stem)}"
-    else:
-        progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
-        times, sal, att = _spectra(y, lage)
-    if verfahren == "ki":
-        pass
     elif instrument == "gehalten":
+        if decay is None:
+            progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
+            times, sal, att = _spectra(y, lage)
         mode = "gehalten"
         cells, starts, conf = _cells_held(times, sal, grid)
     else:
-        pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
-        # automatisch: gezupft, wenn die Melodietöne nach dem Anschlag schnell leiser werden
-        mode = "gezupft" if instrument == "gezupft" or decay < PLUCK_DECAY else "gehalten"
+        if decay is None:
+            progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
+            times, sal, att = _spectra(y, lage)
+            pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
+            # automatisch: gezupft, wenn die Melodietöne nach dem Anschlag schnell leiser werden
+            mode = "gezupft" if instrument == "gezupft" or decay < PLUCK_DECAY else "gehalten"
+            if instrument == "auto":
+                progress(f"Melodie-Instrument erkannt als „{mode}“ (Abklingen auf {decay:.0%} nach 0,2 s).")
+        else:
+            mode = "gezupft"
         if mode == "gezupft":
             cells, starts, conf = pc, ps, pconf
         else:
             cells, starts, conf = _cells_held(times, sal, grid)
-        if instrument == "auto":
-            progress(f"Melodie-Instrument erkannt als „{mode}“ (Abklingen auf {decay:.0%} nach 0,2 s).")
     if octave_check and verfahren != "ki":  # im KI-Weg bestimmt Basic Pitch die Oktave (Prüfung schadet dort)
         cells, moved = _octave_check(cells, starts, grid)
         if moved:

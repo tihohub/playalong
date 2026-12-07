@@ -32,6 +32,29 @@ def synth(tl, path: Path, speed: float, lead: float, sr: int = 22050) -> None:
     sf.write(path, y / max(1e-9, np.abs(y).max()) * 0.8, sr)
 
 
+class _KiAttrappe:
+    """Tut so, als sei die lokale KI eingerichtet; ein Aufruf löst KiGerufen aus."""
+
+    class KiGerufen(Exception):
+        pass
+
+    def __enter__(self):
+        import playalong.ki as ki
+
+        self.ki, self.orig = ki, (ki.status, ki.separate_and_transcribe)
+        ki.status = lambda: {"installed": True}
+
+        def sep(*_a, **_k):
+            raise self.KiGerufen()
+
+        ki.separate_and_transcribe = sep
+        return self
+
+    def __exit__(self, *exc):
+        self.ki.status, self.ki.separate_and_transcribe = self.orig
+        return False
+
+
 class TimelineTest(unittest.TestCase):
     def test_demo_wie_im_player(self):
         tl = build_timeline(load_musicxml(DEMO))
@@ -91,9 +114,12 @@ class DraftTest(unittest.TestCase):
             synth(tl, wav, 1.0, lead)
             tr._to_musicxml = spy
             try:
-                draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
+                draft = tr.transcribe(str(wav), "Test", verfahren="schnell", progress=lambda *_: None)
             finally:
                 tr._to_musicxml = orig
+            # „automatisch“: gehaltene Melodie -> lokale KI, ohne KI -> schnell/gehalten
+            with _KiAttrappe() as k, self.assertRaises(k.KiGerufen):
+                tr.transcribe(str(wav), "Test", progress=lambda *_: None)
         self.assertEqual(draft.key_fifths_concert, -2)  # B-Dur
         self.assertAlmostEqual(draft.tempo, 92, delta=6)
         # Anteil richtig erkannter 16tel (klingende Tonhöhe)
@@ -141,7 +167,8 @@ class DraftTest(unittest.TestCase):
             sf.write(wav, y / np.abs(y).max() * 0.8, sr)
             tr._to_musicxml = spy
             try:
-                draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
+                with _KiAttrappe():  # „automatisch“: gezupfte Melodie -> schnelles Verfahren, KI nicht gerufen
+                    draft = tr.transcribe(str(wav), "Test", progress=lambda *_: None)
             finally:
                 tr._to_musicxml = orig
         self.assertEqual(draft.mode, "gezupft")

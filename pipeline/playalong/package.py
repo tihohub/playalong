@@ -115,7 +115,7 @@ def build_package(score_path: str | Path, audio_path: str | Path | None, out_dir
 
 def build_draft_package(audio_path: str | Path, out_dir: str | Path, *, title: str, composer: str = "",
                         beats_per_bar: int = 4, instrument: str = "auto", lage: str = "auto",
-                        verfahren: str = "schnell", spur: str = "auto", tempo_faktor: float = 1.0,
+                        verfahren: str = "auto", spur: str = "auto", tempo_faktor: float = 1.0,
                         progress=print, info: dict | None = None) -> tuple[Path, Path]:
     """Rohentwurf: Melodie aus der Aufnahme erkennen, als Klarinettenstimme speichern und
     zusammen mit der Aufnahme als Liedpaket ablegen. Gibt (Paket, MusicXML-Entwurf) zurück."""
