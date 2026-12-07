@@ -41,10 +41,6 @@ LAGE_PRIOR = {"auto": 0.15, "hoch": 0.45, "tief": -0.3}  # Vorliebe je Oktave ü
 INSTRUMENTE = ("auto", "gezupft", "gehalten")
 PLUCK_DECAY = 0.75  # Melodietöne fallen nach 0,2 s unter diesen Anteil -> „gezupft“
 
-STEP_SHARP = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"]
-ALT_SHARP = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0]
-STEP_FLAT = ["C", "D", "D", "E", "E", "F", "G", "G", "A", "A", "B", "B"]
-ALT_FLAT = [0, -1, 0, -1, 0, 0, -1, 0, -1, 0, -1, 0]
 MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
 FIFTHS_OF_PC = {0: 0, 7: 1, 2: 2, 9: 3, 4: 4, 11: 5, 6: 6, 1: -5, 8: -4, 3: -3, 10: -2, 5: -1}
@@ -406,21 +402,6 @@ def _key(y: np.ndarray) -> tuple[int, bool]:
     return best[1], best[2]
 
 
-def _dur_parts(n16: int) -> list[int]:
-    """Dauer in 16teln in darstellbare Notenwerte zerlegen (für Bindebögen)."""
-    vals = [16, 12, 8, 6, 4, 3, 2, 1]
-    out = []
-    while n16 > 0:
-        v = next(x for x in vals if x <= n16)
-        out.append(v)
-        n16 -= v
-    return out
-
-
-TYPE = {16: ("whole", 0), 12: ("half", 1), 8: ("half", 0), 6: ("quarter", 1), 4: ("quarter", 0),
-        3: ("eighth", 1), 2: ("eighth", 0), 1: ("16th", 0)}
-
-
 def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: int = 4,
                instrument: str = "auto", lage: str = "auto", smooth: bool = True, verfahren: str = "schnell",
                spur: str = "auto", tempo_faktor: float = 1.0, progress=print) -> Draft:
@@ -509,72 +490,219 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
     label = _label(conf)
     progress(f"Sicherheit der Erkennung: {label} ({conf:.0%})")
 
-    xml, n_notes = _to_musicxml(cells, n_bars, per_bar, beats_per_bar, tempo, fifths, title, composer, starts)
+    xml, n_notes = _to_musicxml(cells, n_bars, per_bar, beats_per_bar, tempo, fifths, title, composer, starts,
+                                minor=not major)
     voiced_ratio = sum(c is not None for c in cells) / max(1, len(cells))
     return Draft(xml, measure_times, end_time, duration, tempo, beats_per_bar, fifths, n_notes, voiced_ratio,
                  mode, conf, label)
 
 
+# --------------------------------------------------------------------------- Notation
+
+TYPE = {16: ("whole", 0), 12: ("half", 1), 8: ("half", 0), 6: ("quarter", 1), 4: ("quarter", 0),
+        3: ("eighth", 1), 2: ("eighth", 0), 1: ("16th", 0)}
+LETTERS = "CDEFGAB"
+LETTER_PC = (0, 2, 4, 5, 7, 9, 11)
+# Halbtöne über dem Grundton -> (Stufe 0..6, Vorzeichen relativ zur Stufe)
+DEGREES_MAJOR = {0: (0, 0), 2: (1, 0), 4: (2, 0), 5: (3, 0), 7: (4, 0), 9: (5, 0), 11: (6, 0),
+                 3: (2, -1), 6: (3, 1), 8: (5, -1), 10: (6, -1)}  # b3, #4, b6, b7
+DEGREES_MINOR = {0: (0, 0), 2: (1, 0), 3: (2, 0), 5: (3, 0), 7: (4, 0), 8: (5, 0), 10: (6, 0),
+                 1: (1, -1), 4: (2, 1), 6: (3, 1), 9: (5, 1), 11: (6, 1)}  # b2, Dur-Terz, #4, #6, Leitton
+SPLINTER = 1  # Noten/Pausen dieser Länge (16tel) gelten als Splitter
+
+
+def _speller(fifths: int, minor: bool):
+    """Notierte Tonhöhe (MIDI) -> (Stammton, Vorzeichen, Oktave), passend zur Tonart."""
+    t_letter = (4 * fifths) % 7  # Dur-Grundton: jede Quinte = 4 Stammtöne weiter
+    t_pc = (7 * fifths) % 12
+    degrees = DEGREES_MAJOR
+    if minor:
+        t_letter, t_pc, degrees = (t_letter + 5) % 7, (t_pc + 9) % 12, DEGREES_MINOR
+
+    def spell(midi: int) -> tuple[str, int, int]:
+        iv = (midi - t_pc) % 12
+        if iv in degrees:
+            deg = degrees[iv][0]
+        else:  # +1 in Dur: Kreuz- oder B-Tonart entscheidet
+            deg = 0 if fifths >= 0 else 1
+        letter = (t_letter + deg) % 7
+        alter = (midi - LETTER_PC[letter] + 6) % 12 - 6
+        octave = (midi - alter - LETTER_PC[letter]) // 12 - 1
+        return LETTERS[letter], alter, octave
+
+    return spell
+
+
+def _events(cells, starts):
+    """Zusammenhängende [Start, Ende, Tonhöhe|None] über das ganze Stück (neuer Ton bei neuem Anschlag)."""
+    ev = []
+    for i, c in enumerate(cells):
+        if ev and ev[-1][2] == c and not (starts[i] and c is not None):
+            ev[-1][1] = i + 1
+        else:
+            ev.append([i, i + 1, c])
+    return ev
+
+
+def _clean(ev, starts):
+    """Splitter entfernen: einzelne 16tel-Pausen zwischen Tönen, Ausreißer zwischen gleichen Tönen,
+    vereinzelte 16tel zwischen längeren Pausen."""
+    def ln(e):
+        return e[1] - e[0]
+
+    changed = True
+    while changed:
+        changed = False
+        for k in range(1, len(ev) - 1):
+            a, x, b = ev[k - 1], ev[k], ev[k + 1]
+            if ln(x) > SPLINTER:
+                continue
+            if x[2] is None and a[2] is not None and b[2] is not None:
+                x[2] = a[2]  # kurze Lücke: vorigen Ton verlängern
+            elif x[2] is not None and a[2] is not None and a[2] == b[2] != x[2]:
+                x[2] = a[2]  # Ausreißer zwischen gleichen Tönen
+            elif x[2] is not None and a[2] is None and b[2] is None and ln(a) > SPLINTER and ln(b) > SPLINTER:
+                x[2] = None  # vereinzelter Splitter in einer Pause
+            else:
+                continue
+            changed = True
+        if changed:  # Nachbarn gleicher Tonhöhe zusammenführen (außer bei neuem Anschlag)
+            out = [ev[0]]
+            for e in ev[1:]:
+                if out[-1][2] == e[2] and not (e[2] is not None and starts[e[0]]):
+                    out[-1][1] = e[1]
+                else:
+                    out.append(e)
+            ev = out
+    return ev
+
+
+def _split_bar(pos: int, length: int, beats_per_bar: int, rest: bool) -> list[int]:
+    """Dauer (16tel) ab Position im Takt in lesbare Notenwerte zerlegen: Schläge bleiben sichtbar,
+    in 4/4 wird die Taktmitte nur von Noten ab Schlag 1 überbunden."""
+    out = []
+    while length > 0:
+        off = pos % 4
+        if off:  # innerhalb eines Schlags: bis zum nächsten Schlag
+            take = min(length, 4 - off)
+        elif length < 4:
+            take = length
+        else:
+            b = pos // 4
+            if beats_per_bar == 4:
+                span = (4, 1, 2, 1)[b]
+            elif beats_per_bar == 3:
+                span = (3, 2, 1)[b]
+            else:
+                span = 2 if b % 2 == 0 else 1
+            take = min(length // 4, span) * 4
+            if not rest and take == 4 and span >= 2 and length >= 6:
+                take = 6  # punktierte Viertel
+            if rest and take in (6, 12):
+                take = 8 if take == 12 else 4
+        out.append(take)
+        pos += take
+        length -= take
+    return out
+
+
+def _beams(notes) -> None:
+    """Balken je Schlag: notes = [dict(pos, dur, rest)] eines Takts; setzt n['beams']."""
+    groups: dict[int, list] = {}
+    for n in notes:
+        if not n["rest"] and n["dur"] < 4 and (n["pos"] // 4) == ((n["pos"] + n["dur"] - 1) // 4):
+            groups.setdefault(n["pos"] // 4, []).append(n)
+        n["beams"] = []
+    for g in groups.values():
+        # nur lückenlose Folgen (Pausen unterbrechen den Balken)
+        runs, cur = [], []
+        for n in g:
+            if cur and cur[-1]["pos"] + cur[-1]["dur"] != n["pos"]:
+                runs.append(cur)
+                cur = []
+            cur.append(n)
+        runs.append(cur)
+        for r in runs:
+            if len(r) < 2:
+                continue
+            for i, n in enumerate(r):
+                lvl1 = "begin" if i == 0 else "end" if i == len(r) - 1 else "continue"
+                n["beams"].append((1, lvl1))
+                if n["dur"] != 1:
+                    continue
+                prev = i > 0 and r[i - 1]["dur"] == 1
+                nxt = i < len(r) - 1 and r[i + 1]["dur"] == 1
+                lvl2 = ("continue" if prev and nxt else "end" if prev else "begin" if nxt
+                        else "forward hook" if i == 0 else "backward hook")
+                n["beams"].append((2, lvl2))
+
+
 def _to_musicxml(cells, n_bars, per_bar, beats_per_bar, tempo, fifths_concert, title, composer,
-                 starts=None) -> tuple[str, int]:
+                 starts=None, minor: bool = False) -> tuple[str, int]:
     """Klarinette in B: notiert große Sekunde höher, Tonart +2 Quinten."""
     w_fifths = fifths_concert + 2
     if w_fifths > 6:
         w_fifths -= 12
-    flats = w_fifths < 0
+    spell = _speller(w_fifths, minor)
     div = 4  # divisions pro Viertel = 16tel
+    starts = list(starts) if starts else [False] * len(cells)
+    ev = _clean(_events(cells, starts), starts)
+    n_notes = sum(e[2] is not None for e in ev)
+
+    # in Takte schneiden, über die Taktgrenze gebundene Töne merken
+    bars: list[list] = [[] for _ in range(n_bars)]
+    for a0, b, p in ev:
+        a = a0
+        while a < b:
+            bar = a // per_bar
+            end = min(b, (bar + 1) * per_bar)
+            if bar < n_bars:
+                bars[bar].append({"pos": a - bar * per_bar, "len": end - a, "p": p,
+                                  "tie_in": p is not None and a > a0, "tie_out": p is not None and end < b})
+            a = end
+
     parts = []
-    n_notes = 0
     for bar in range(n_bars):
-        seg = cells[bar * per_bar:(bar + 1) * per_bar]
-        st = starts[bar * per_bar:(bar + 1) * per_bar] if starts else [False] * len(seg)
-        # Läufe gleicher Tonhöhe (neuer Ton bei neuem Anschlag, auch wenn gleich hoch)
-        runs = []
-        for c, new in zip(seg, st):
-            if runs and runs[-1][0] == c and not (new and c is not None):
-                runs[-1][1] += 1
-            else:
-                runs.append([c, 1])
         body = []
         if bar == 0:
+            mode = "<mode>minor</mode>" if minor else "<mode>major</mode>"
             body.append(
-                f"<attributes><divisions>{div}</divisions><key><fifths>{w_fifths}</fifths></key>"
+                f"<attributes><divisions>{div}</divisions><key><fifths>{w_fifths}</fifths>{mode}</key>"
                 f"<time><beats>{beats_per_bar}</beats><beat-type>4</beat-type></time>"
                 "<clef><sign>G</sign><line>2</line></clef>"
                 "<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose></attributes>"
                 f'<direction placement="above"><direction-type><words font-style="italic">Rohentwurf – bitte prüfen</words></direction-type>'
                 f'<direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{round(tempo)}</per-minute></metronome></direction-type>'
                 f'<sound tempo="{round(tempo, 1)}"/></direction>')
-        if all(c is None for c in seg):
+        segs = bars[bar]
+        if all(s["p"] is None for s in segs):
             body.append(f'<note><rest measure="yes"/><duration>{per_bar}</duration><voice>1</voice></note>')
         else:
-            for pitch, length in runs:
-                pieces = _dur_parts(length)
-                for k, p in enumerate(pieces):
-                    typ, dots = TYPE[p]
-                    dot = "<dot/>" * dots
-                    if pitch is None:
-                        body.append(f"<note><rest/><duration>{p}</duration><voice>1</voice><type>{typ}</type>{dot}</note>")
-                        continue
-                    w = pitch + 2  # notiert
-                    pc = w % 12
-                    step = (STEP_FLAT if flats else STEP_SHARP)[pc]
-                    alt = (ALT_FLAT if flats else ALT_SHARP)[pc]
-                    octave = w // 12 - 1
-                    a = f"<alter>{alt}</alter>" if alt else ""
-                    tie, tied = "", ""
-                    if len(pieces) > 1:
-                        if k > 0:
-                            tie += '<tie type="stop"/>'
-                            tied += '<tied type="stop"/>'
-                        if k < len(pieces) - 1:
-                            tie += '<tie type="start"/>'
-                            tied += '<tied type="start"/>'
-                    nots = f"<notations>{tied}</notations>" if tied else ""
-                    body.append(f"<note><pitch><step>{step}</step>{a}<octave>{octave}</octave></pitch>"
-                                f"<duration>{p}</duration>{tie}<voice>1</voice><type>{typ}</type>{dot}{nots}</note>")
-                    if k == 0:
-                        n_notes += 1
+            notes = []
+            for s in segs:
+                pieces = _split_bar(s["pos"], s["len"], beats_per_bar, s["p"] is None)
+                pos = s["pos"]
+                for k, d in enumerate(pieces):
+                    notes.append({"pos": pos, "dur": d, "rest": s["p"] is None, "p": s["p"],
+                                  "stop": k > 0 or s["tie_in"], "start": k < len(pieces) - 1 or s["tie_out"]})
+                    pos += d
+            _beams(notes)
+            for n in notes:
+                typ, dots = TYPE[n["dur"]]
+                dot = "<dot/>" * dots
+                if n["rest"]:
+                    body.append(f"<note><rest/><duration>{n['dur']}</duration><voice>1</voice>"
+                                f"<type>{typ}</type>{dot}</note>")
+                    continue
+                step, alt, octave = spell(n["p"] + 2)  # notiert
+                a = f"<alter>{alt}</alter>" if alt else ""
+                tie = ('<tie type="stop"/>' if n["stop"] else "") + ('<tie type="start"/>' if n["start"] else "")
+                tied = ('<tied type="stop"/>' if n["stop"] else "") + ('<tied type="start"/>' if n["start"] else "")
+                nots = f"<notations>{tied}</notations>" if tied else ""
+                beams = "".join(f'<beam number="{lv}">{v}</beam>' for lv, v in n["beams"])
+                body.append(f"<note><pitch><step>{step}</step>{a}<octave>{octave}</octave></pitch>"
+                            f"<duration>{n['dur']}</duration>{tie}<voice>1</voice><type>{typ}</type>{dot}"
+                            f"{beams}{nots}</note>")
         if bar == n_bars - 1:
             body.append('<barline location="right"><bar-style>light-heavy</bar-style></barline>')
         parts.append(f'<measure number="{bar + 1}">{"".join(body)}</measure>')

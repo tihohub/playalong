@@ -82,9 +82,9 @@ class DraftTest(unittest.TestCase):
         captured = {}
         orig = tr._to_musicxml
 
-        def spy(cells, *a):
+        def spy(cells, *a, **k):
             captured["cells"] = cells
-            return orig(cells, *a)
+            return orig(cells, *a, **k)
 
         with tempfile.TemporaryDirectory() as d:
             wav = Path(d) / "etuede.wav"
@@ -198,3 +198,85 @@ class KiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotationTest(unittest.TestCase):
+    """Lesbarkeit des Rohentwurf-Exports (ohne Audio)."""
+
+    @staticmethod
+    def export(cells, starts=None, fifths=-2, minor=False, beats=4):
+        import xml.etree.ElementTree as ET
+
+        import playalong.transcribe as tr
+
+        per_bar = beats * 4
+        n_bars = len(cells) // per_bar
+        xml, n = tr._to_musicxml(cells, n_bars, per_bar, beats, 100, fifths, "T", "", starts, minor=minor)
+        return ET.fromstring(xml.split("\n", 2)[2]), n
+
+    @staticmethod
+    def notes(root, bar=None):
+        ms = root.iter("measure") if bar is None else [list(root.iter("measure"))[bar]]
+        return [n for m in ms for n in m.iter("note")]
+
+    def test_takte_gehen_auf(self):
+        rng = np.random.default_rng(1)
+        cells = [None if v < 3 else int(60 + v) for v in rng.integers(0, 15, 16 * 12)]
+        for k in range(0, len(cells), 3):  # längere Töne
+            cells[k + 1:k + 3] = [cells[k]] * len(cells[k + 1:k + 3])
+        root, _ = self.export(cells)
+        for m in root.iter("measure"):
+            self.assertEqual(sum(int(n.findtext("duration")) for n in m.iter("note")), 16, m.get("number"))
+
+    def test_synkope_wird_am_schlag_geteilt(self):
+        c, e = 58, 62  # klingend B, D
+        cells = [c] + [e] * 4 + [c] * 11
+        root, _ = self.export(cells)
+        d = [(n.findtext("type"), n.find("dot") is not None) for n in self.notes(root)]
+        # 16tel, punktierte 8tel ~ 16tel (Bogen über Schlag 2), dann ab Schlag 2 weiter
+        self.assertEqual(d[:3], [("16th", False), ("eighth", True), ("16th", False)])
+        ties = [n.find("tie") is not None for n in self.notes(root)]
+        self.assertTrue(ties[1] and ties[2])
+
+    def test_balken_je_schlag(self):
+        cells = [60, 62, 64, 65] + [67, 67, 69, 69] + [70] * 8
+        root, _ = self.export(cells)
+        ns = self.notes(root)
+        b1 = [[(b.get("number"), b.text) for b in n.findall("beam")] for n in ns[:4]]
+        self.assertEqual(b1[0], [("1", "begin"), ("2", "begin")])
+        self.assertEqual(b1[3], [("1", "end"), ("2", "end")])
+        self.assertEqual([b.text for b in ns[4].findall("beam")], ["begin"])  # zwei 8tel
+        self.assertEqual(ns[-1].findall("beam"), [])  # Halbe
+
+    def test_vorzeichen_passend_zur_tonart(self):
+        # klingend g-Moll (2 b) -> notiert a-Moll: Leitton Gis statt As
+        root, _ = self.export([66] * 16, fifths=-2, minor=True)
+        p = self.notes(root)[0].find("pitch")
+        self.assertEqual((p.findtext("step"), p.findtext("alter")), ("G", "1"))
+        self.assertEqual(root.findtext(".//key/mode"), "minor")
+        # klingend B-Dur -> notiert C-Dur: kleine Septime als B statt Ais
+        root, _ = self.export([68] * 16, fifths=-2)
+        p = self.notes(root)[0].find("pitch")
+        self.assertEqual((p.findtext("step"), p.findtext("alter"), p.findtext("octave")), ("B", "-1", "4"))
+        # Kreuz-Tonart: klingend E-Dur (4 #) -> notiert Fis-Dur, Leitton Eis
+        root, _ = self.export([63] * 16, fifths=4)
+        p = self.notes(root)[0].find("pitch")
+        self.assertEqual((p.findtext("step"), p.findtext("alter"), p.findtext("octave")), ("E", "1", "4"))
+
+    def test_splitter_werden_entfernt(self):
+        cells = [60] * 3 + [None] + [60] * 4 + [60, 61, 60, 60] + [None] * 4
+        root, n = self.export(cells)
+        self.assertEqual(n, 1)  # Lücke und Ausreißer verschwinden, ein einziger Ton
+        cells = [None] * 6 + [72] + [None] * 9
+        root, n = self.export(cells)
+        self.assertEqual(n, 0)
+        self.assertIsNotNone(self.notes(root)[0].find("rest"))
+
+    def test_bogen_ueber_taktstrich(self):
+        cells = [None] * 12 + [60] * 8 + [None] * 12
+        root, n = self.export(cells)
+        self.assertEqual(n, 1)
+        last = self.notes(root, 0)[-1]
+        first = self.notes(root, 1)[0]
+        self.assertEqual(last.find("tie").get("type"), "start")
+        self.assertEqual(first.find("tie").get("type"), "stop")
