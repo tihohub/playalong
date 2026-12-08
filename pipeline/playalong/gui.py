@@ -145,7 +145,7 @@ def run_draft(job: Job, req: dict) -> None:
         info: dict = {}
         instrument = req.get("instrument") if req.get("instrument") in ("auto", "gezupft", "gehalten") else "auto"
         lage = req.get("lage") if req.get("lage") in ("auto", "hoch", "tief") else "auto"
-        verfahren = "ki" if req.get("verfahren") == "ki" else "schnell"
+        verfahren = req.get("verfahren") if req.get("verfahren") in ("auto", "schnell", "ki") else "auto"
         spur = req.get("spur") if req.get("spur") in ("auto", "vocals", "guitar", "piano", "other") else "auto"
         try:
             tempo_faktor = min(8.0, max(0.125, float(req.get("tempo_faktor") or 1)))

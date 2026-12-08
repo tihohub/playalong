@@ -126,6 +126,7 @@ th { color:var(--muted); font-weight:500; font-size:.85rem; }
       <select id="e-taktart"><option value="4">4 Schläge pro Takt (4/4, 2/2)</option><option value="3">3 Schläge pro Takt (3/4)</option></select>
       <label for="e-verfahren">Verfahren</label>
       <select id="e-verfahren">
+        <option value="auto">automatisch (gezupft: schnell, sonst lokale KI)</option>
         <option value="schnell">schnell (ohne KI, Sekunden)</option>
         <option value="ki">genauer mit lokaler KI (Demucs + Basic Pitch, einige Minuten)</option>
       </select>
@@ -296,12 +297,15 @@ setupDrop('aufnahme');
 // ---------- Bauen
 function kiSelected() { return state.art === 'entwurf' && $('e-verfahren').value === 'ki'; }
 function showVerfahren() {
-  const isKi = $('e-verfahren').value === 'ki';
-  for (const el of document.querySelectorAll('.ki-only')) el.classList.toggle('hidden', !isKi);
+  const v = $('e-verfahren').value;
+  const isKi = v === 'ki', usesKi = v === 'ki' || v === 'auto';
+  for (const el of document.querySelectorAll('.ki-only')) el.classList.toggle('hidden', !usesKi);
   for (const el of document.querySelectorAll('.fast-only')) el.classList.toggle('hidden', isKi);
   const box = $('ki-box');
-  box.classList.toggle('hidden', !(isKi && state.art === 'entwurf' && state.aufnahme && !state.kiInstalled));
-  $('ki-text').innerHTML = '<b>Die lokale KI ist noch nicht eingerichtet.</b> Einmalig werden ca. 1,6 GB heruntergeladen (eigenes Python, PyTorch, Demucs, Basic Pitch) – je nach Internet einige Minuten. Danach läuft alles ohne Internet auf diesem Rechner.';
+  box.classList.toggle('hidden', !(usesKi && state.art === 'entwurf' && state.aufnahme && !state.kiInstalled));
+  $('ki-text').innerHTML = '<b>Die lokale KI ist noch nicht eingerichtet.</b> '
+    + (isKi ? '' : 'Bis dahin nimmt „automatisch“ immer das schnelle Verfahren. Für Bläser, Streicher und Gesang ist die KI deutlich genauer. ')
+    + 'Einmalig werden ca. 1,6 GB heruntergeladen (eigenes Python, PyTorch, Demucs, Basic Pitch) – je nach Internet einige Minuten. Danach läuft alles ohne Internet auf diesem Rechner.';
   updateBuild();
 }
 $('e-verfahren').addEventListener('change', showVerfahren);
@@ -339,6 +343,7 @@ function updateBuild() {
   $('build-hint').textContent = state.busy ? '' : !state.zielOk ? 'Zuerst einen Zielordner festlegen.'
     : entwurf ? (!state.aufnahme ? 'Zuerst eine Aufnahme auswählen.'
       : kiSelected() ? (state.kiInstalled ? 'Spurtrennung und Notenerkennung mit lokaler KI (einige Minuten).' : 'Zuerst die KI-Erweiterung einrichten.')
+      : $('e-verfahren').value === 'auto' && state.kiInstalled ? 'Gezupfte Melodie: schnell (ca. 10–30 s), sonst mit lokaler KI (einige Minuten).'
       : 'Melodie wird aus der Aufnahme erkannt (dauert ca. 10–30 s).')
     : !state.partitur ? 'Zuerst eine Partitur auswählen.'
     : state.aufnahme ? 'Partitur + Aufnahme: mit Abgleich und Prüfbericht.' : 'Nur Partitur: Begleitung kommt aus den Noten.';
@@ -410,7 +415,7 @@ $('reset').onclick = () => {
   $('e-taktart').value = '4';
   state.tempoFaktor = 1;
   $('e-instrument').value = 'auto';
-  $('e-verfahren').value = 'schnell';
+  $('e-verfahren').value = 'auto';
   $('e-spur').value = 'auto';
   $('e-lage').value = 'auto';
   $('log').classList.add('hidden');

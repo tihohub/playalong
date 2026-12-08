@@ -14,7 +14,9 @@ Vorgehen (nur CPU, nur librosa/numpy):
     Mehrheitsentscheidung.
 4b. „gezupft“ (Banjo, Mandoline, Gitarre, Klavier): Töne beginnen an hörbaren Anschlägen;
     je Anschlag zählt die Tonhöhe, deren Energie dort neu einsetzt.
-    „automatisch“ rechnet beide und nimmt das eindeutigere Ergebnis.
+    Instrument „automatisch“: gezupft, wenn die Melodietöne nach dem Anschlag schnell abklingen.
+Verfahren „automatisch“ (Standard): gezupfte Melodie -> schnelles Verfahren, sonst lokale KI
+(Demucs + Basic Pitch), falls eingerichtet. So war es am Testsatz je Besetzung am genauesten.
 5. Melodielinie glätten: Oktave je Ton im Zusammenhang wählen (Viterbi: kleine Sprünge, nahe der
    gleitenden Hauptlage, andere Oktave nur wenn hörbar); kurze Ausreißer entfernen.
 6. Tonart schätzen (Krumhansl), MusicXML in B-Notation schreiben, Sicherheit angeben.
@@ -111,6 +113,8 @@ def _spectra(y: np.ndarray, lage: str):
     D = np.maximum(0, Lr - np.concatenate([Lr[:, :lag], Lr[:, :-lag]], axis=1))
     att = _restrict(_harmonic_sum(D, n_cand_ext), lage)
     times = librosa.frames_to_time(np.arange(C.shape[1]), sr=SR, hop_length=HOP)
+    global _LAST_SPEC  # für die Oktavprüfung (ungedämpftes Spektrum)
+    _LAST_SPEC = (times, np.log1p(10 * C / (C.max() + 1e-9)))
     return times, sal, att
 
 
@@ -305,6 +309,9 @@ def _smooth_line(cells, starts, times, sal, grid):
 # --------------------------------------------------------------------------- Verfahren „lokale KI“
 
 KI_MIN_DUR = 0.06  # kürzere erkannte Töne verwerfen (s)
+OVERTONE_STEPS = (12, 19, 24, 28)  # Oktave, Duodezime, Doppeloktave, große Terz darüber
+KI_OVERTONE_FACTOR = 1.0  # Ton gilt als Oberton, wenn er nicht lauter ist als der tiefere Ton (Testsatz: Klarinette 0,25 -> 0,54)
+KI_OVERTONES = True
 
 
 def _cells_from_events(events, grid) -> tuple[list, list, float]:
@@ -320,6 +327,11 @@ def _cells_from_events(events, grid) -> tuple[list, list, float]:
             groups.append([e])
     notes = []
     for g in groups:
+        if KI_OVERTONES and len(g) > 1:
+            # Obertöne eines gleichzeitig erkannten tieferen Tons verwerfen (Basic Pitch erkennt sie
+            # bei Bläsern oft als eigene Noten)
+            g = [x for x in g if not any((x[2] - y[2]) in OVERTONE_STEPS and x[3] <= KI_OVERTONE_FACTOR * y[3]
+                                         for y in g if y is not x)] or g
         loud = max(x[3] for x in g)
         cand = [x for x in g if x[3] >= 0.5 * loud]
         s, e, p, a = max(cand, key=lambda x: x[2])
@@ -360,6 +372,43 @@ def _line_clarity(cells, starts, times, sal, grid) -> float:
             best = int(k + np.argmax(col[max(0, k - 1):k + 2]) - (1 if k > 0 else 0))
             vals.append(_clarity(col, best))
     return float(np.mean(vals)) if vals else 0.0
+
+
+_LAST_SPEC = None
+# gemessen am Testsatz (gezupfte Gitarre über Streichern: F1 0,56 -> 0,94, andere Besetzungen unverändert)
+OCTAVE_FIFTH = 0.15  # Quinte über dem Ton (3. Teilton der Unteroktave) mindestens so stark (Anteil am Ton)
+OCTAVE_LOW = 0.6  # Unteroktave mindestens so stark (Anteil am Ton)
+
+
+def _octave_check(cells, starts, grid):
+    """Ton eine Oktave tiefer setzen, wenn er offenbar nur der 2. Teilton eines tieferen Tons ist:
+    Unteroktave hörbar UND Quinte darüber (= 3. Teilton der Unteroktave) deutlich vorhanden.
+    Typisch bei Gitarre, Banjo & Co., deren Oktav-Oberton stärker ist als der Grundton."""
+    if _LAST_SPEC is None:
+        return cells, 0
+    times, L = _LAST_SPEC
+    fidx = np.searchsorted(times, grid)
+    notes = _notes_from_cells(cells, starts)
+    moved = 0
+
+    def level(m, a, b):
+        k = (m - MIDI_EXT) * BINS_PER_SEMI
+        if k < 0 or k + 1 >= L.shape[0]:
+            return 0.0
+        return float(L[max(0, k - 1):k + 2, a:b].max(axis=0).mean())
+
+    for a, b, p in notes:
+        if p - 12 < MIDI_LO:
+            continue
+        fa, fb = fidx[a], max(fidx[a] + 1, fidx[min(b, len(fidx) - 1)])
+        c = level(p, fa, fb)
+        if c <= 0:
+            continue
+        if level(p - 12, fa, fb) >= OCTAVE_LOW * c and level(p + 7, fa, fb) >= OCTAVE_FIFTH * c:
+            for i in range(a, b):
+                cells[i] = p - 12
+            moved += 1
+    return cells, moved
 
 
 def _label(conf: float) -> str:
@@ -403,8 +452,9 @@ def _key(y: np.ndarray) -> tuple[int, bool]:
 
 
 def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: int = 4,
-               instrument: str = "auto", lage: str = "auto", smooth: bool = True, verfahren: str = "schnell",
-               spur: str = "auto", tempo_faktor: float = 1.0, progress=print) -> Draft:
+               instrument: str = "auto", lage: str = "auto", smooth: bool = True, verfahren: str = "auto",
+               spur: str = "auto", tempo_faktor: float = 1.0, octave_check: bool = True,
+               progress=print) -> Draft:
     import librosa
 
     progress("Aufnahme wird geladen …")
@@ -441,6 +491,32 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
     grid.append(beats[-1])
     grid = np.array(grid)
 
+    decay = None
+    if verfahren == "auto":
+        # Wahl nach Instrument (Testsatz-F1: gezupft schnell 0,94 / KI ca. 0,42,
+        # Bläser, Gesang, Streicher KI 0,47-0,54 / schnell 0,00-0,49)
+        progress("Melodie-Instrument wird bestimmt …")
+        times, sal, att = _spectra(y, lage)
+        pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
+        plucked = instrument == "gezupft" or (instrument == "auto" and decay < PLUCK_DECAY)
+        if instrument == "auto":
+            progress(f"Melodie-Instrument erkannt als „{'gezupft' if plucked else 'gehalten'}“ "
+                     f"(Abklingen auf {decay:.0%} nach 0,2 s).")
+        if plucked:
+            verfahren = "schnell"
+            instrument = "gezupft"
+            progress("Gezupfte Melodie: schnelles Verfahren (dafür am genauesten).")
+        else:
+            from . import ki
+
+            if ki.status()["installed"]:
+                verfahren = "ki"
+                progress("Gehaltene Melodie: lokale KI (dafür am genauesten).")
+            else:
+                verfahren = "schnell"
+                instrument = "gehalten"
+                progress("Lokale KI ist nicht eingerichtet: schnelles Verfahren "
+                         "(genauer wäre die KI, einmalig „KI einrichten“).")
     if verfahren == "ki":
         from . import ki
 
@@ -452,24 +528,31 @@ def transcribe(audio_path: str, title: str, composer: str = "", beats_per_bar: i
         cells, starts, _ = _cells_from_events(res["stems"][stem]["events"], grid)
         conf = _line_clarity(cells, starts, times, sal, grid)
         mode = f"KI, Spur {ki.STEM_NAMES.get(stem, stem)}"
-    else:
-        progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
-        times, sal, att = _spectra(y, lage)
-    if verfahren == "ki":
-        pass
     elif instrument == "gehalten":
+        if decay is None:
+            progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
+            times, sal, att = _spectra(y, lage)
         mode = "gehalten"
         cells, starts, conf = _cells_held(times, sal, grid)
     else:
-        pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
-        # automatisch: gezupft, wenn die Melodietöne nach dem Anschlag schnell leiser werden
-        mode = "gezupft" if instrument == "gezupft" or decay < PLUCK_DECAY else "gehalten"
+        if decay is None:
+            progress("Melodie wird gesucht (Bass und Liegetöne werden herausgerechnet) …")
+            times, sal, att = _spectra(y, lage)
+            pc, ps, pconf, decay = _cells_plucked(y, times, sal, att, grid)
+            # automatisch: gezupft, wenn die Melodietöne nach dem Anschlag schnell leiser werden
+            mode = "gezupft" if instrument == "gezupft" or decay < PLUCK_DECAY else "gehalten"
+            if instrument == "auto":
+                progress(f"Melodie-Instrument erkannt als „{mode}“ (Abklingen auf {decay:.0%} nach 0,2 s).")
+        else:
+            mode = "gezupft"
         if mode == "gezupft":
             cells, starts, conf = pc, ps, pconf
         else:
             cells, starts, conf = _cells_held(times, sal, grid)
-        if instrument == "auto":
-            progress(f"Melodie-Instrument erkannt als „{mode}“ (Abklingen auf {decay:.0%} nach 0,2 s).")
+    if octave_check and verfahren != "ki":  # im KI-Weg bestimmt Basic Pitch die Oktave (Prüfung schadet dort)
+        cells, moved = _octave_check(cells, starts, grid)
+        if moved:
+            progress(f"{moved} Töne eine Oktave tiefer gesetzt (Oberton statt Grundton erkannt).")
     if smooth:
         cells, starts = _smooth_line(cells, starts, times, sal, grid)
 
